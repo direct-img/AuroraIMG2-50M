@@ -2,12 +2,15 @@ FROM python:3.14.9-slim@sha256:35caba83af2fe6da9a5d922f9b0156f21d1246a48278c58a0
 COPY --from=ghcr.io/astral-sh/uv:0.9.30@sha256:538e0b39736e7feae937a65983e49d2ab75e1559d35041f9878b7b7e51de91e4 /uv /usr/local/bin/uv
 WORKDIR /app
 COPY requirements.txt .
-RUN uv pip install --system --no-cache -r requirements.txt
+# Bytecode is compiled here and never written at run time (PYTHONDONTWRITEBYTECODE). The image ships without it, and the
+# app user can't save any, so every health check recompiled its imports and each refused write stayed in the kernel's
+# cache: about 32 KB a check, 90 MB a day, counted against the container's memory limit
+RUN uv pip install --system --no-cache -r requirements.txt && python -m compileall -q /usr/local/lib/python3.14
 COPY model model
 COPY app.py .
 RUN useradd --system --uid 10001 app
 USER app
-ENV PORT=8080 PYTHONUNBUFFERED=1
+ENV PORT=8080 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ[\"PORT\"]}/health', timeout=4)"
 CMD ["python", "app.py"]
