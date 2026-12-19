@@ -1,7 +1,8 @@
 # AuroraIMG2-50M image API. GET /generate?prompt=... with "Authorization: Bearer $AURORA_API_KEY" returns an image.
 # Runs the ONNX export of https://huggingface.co/AuroraAI-Research/AuroraIMG2-50M-Preview (int8 weights), decoded
 # with TAEF2 (https://huggingface.co/madebyollin/taef2), on CPU with onnxruntime.
-import os, io, json, hmac, time, zlib, threading
+import os, io, gc, json, hmac, time, zlib, ctypes, threading
+from contextlib import contextmanager
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 from pathlib import Path
@@ -14,27 +15,53 @@ PORT = int(os.environ.get("PORT", 8080))
 THREADS = int(os.environ.get("THREADS", 2))          # onnxruntime threads per generation
 CONCURRENCY = int(os.environ.get("CONCURRENCY", 1))  # generations at once; the rest queue
 MAX_QUEUE = int(os.environ.get("MAX_QUEUE", 3))      # queued requests beyond this get 503
+IDLE = int(os.environ.get("IDLE", 240))              # seconds without a generation before the models leave RAM; 0 keeps them
 FORMATS = {"webp": ("WEBP", "image/webp", {"quality": 90}), "png": ("PNG", "image/png", {}), "jpeg": ("JPEG", "image/jpeg", {"quality": 90})}
 
 M = Path(__file__).parent / "model"
 opts = ort.SessionOptions()
 opts.intra_op_num_threads, opts.inter_op_num_threads = THREADS, 1
 opts.enable_cpu_mem_arena = False  # ~90 MB less peak RAM (260 vs 350 MB) at the same speed
-S = {n: ort.InferenceSession(M / f"{n}.onnx", opts, providers=["CPUExecutionProvider"]) for n in ("text_encoder", "denoiser", "decoder")}
-run = lambda n, **x: S[n].run(None, x)[0]
 tok = Tokenizer.from_file(str(M / "tokenizer.json"))
 C = json.loads((M / "config.json").read_text())
+# The learned empty prompt that guidance pushes away from: <bos> <null> <eos>
+NULL = np.full((1, C["max_tokens"]), C["pad_id"], np.int64)
+NULL[0, :3] = C["bos_id"], C["null_id"], C["eos_id"]
+NULL_MASK = NULL != C["pad_id"]
+
+# The models are in RAM only while requests come in. A generation that finds them gone loads them first (~1s), and
+# IDLE seconds after the last one they are dropped, which takes the idle container from ~170 MB to ~45
+S, hold, using, used = {}, threading.Lock(), 0, 0.0
+run = lambda n, **x: S[n].run(None, x)[0]
+trim = getattr(ctypes.CDLL(None), "malloc_trim", lambda _: 0)  # glibc keeps freed memory to itself unless asked
+
+@contextmanager
+def models():
+    global using, used, NULL_CTX
+    with hold:
+        if not S:
+            t0 = time.perf_counter()
+            S.update({n: ort.InferenceSession(M / f"{n}.onnx", opts, providers=["CPUExecutionProvider"]) for n in ("text_encoder", "denoiser", "decoder")})
+            NULL_CTX = run("text_encoder", ids=NULL)
+            print(f"models loaded in {round((time.perf_counter() - t0) * 1000)} ms", flush=True)
+        using += 1
+    try: yield
+    finally:
+        with hold: using, used = using - 1, time.monotonic()
+
+def drop():
+    while True:
+        time.sleep(10)
+        with hold:
+            if S and not using and time.monotonic() - used > IDLE:
+                S.clear(); gc.collect(); trim(0)
+                print(f"models dropped after {IDLE}s without a generation", flush=True)
 
 # Same layout as the reference pipeline: <bos>, up to 62 tokens of the prompt with a leading space, <eos>, padded to 64
 def encode(p):
     ids = tok.encode(" " + " ".join(p.split()), add_special_tokens=False).ids[:C["max_tokens"] - 2]
     t = np.array([[C["bos_id"], *ids, C["eos_id"]] + [C["pad_id"]] * (C["max_tokens"] - 2 - len(ids))], np.int64)
     return run("text_encoder", ids=t), t != C["pad_id"]
-
-# The learned empty prompt that guidance pushes away from: <bos> <null> <eos>
-NULL = np.full((1, C["max_tokens"]), C["pad_id"], np.int64)
-NULL[0, :3] = C["bos_id"], C["null_id"], C["eos_id"]
-NULL_CTX, NULL_MASK = run("text_encoder", ids=NULL), NULL != C["pad_id"]
 
 # Euler on the rectified-flow ODE from t=1 (noise) to 0, with classifier-free guidance, as in the reference pipeline
 def generate(prompt, steps, cfg, seed):
@@ -90,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
             queued += 1
         try:
             t0 = time.perf_counter()
-            with gen_slots: img = generate(p["prompt"], p["steps"], p["cfg"], p["seed"])
+            with gen_slots, models(): img = generate(p["prompt"], p["steps"], p["cfg"], p["seed"])
             if p["size"] != 256: img = img.resize((p["size"],) * 2, Image.LANCZOS)
             fmt, ctype, save = FORMATS[p["fmt"]]
             buf = io.BytesIO(); img.save(buf, fmt, **save)
@@ -100,8 +127,9 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     if not KEY: print("warning: AURORA_API_KEY is not set, so /generate rejects every request", flush=True)
-    generate("warmup", 2, 3.0, 0)
+    with models(): generate("warmup", 2, 3.0, 0)
+    if IDLE: threading.Thread(target=drop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     server.daemon_threads = True
-    print(f"listening on :{PORT} (threads={THREADS}, concurrency={CONCURRENCY})", flush=True)
+    print(f"listening on :{PORT} (threads={THREADS}, concurrency={CONCURRENCY}, idle={IDLE}s)", flush=True)
     server.serve_forever()

@@ -37,6 +37,7 @@ Errors are JSON `{"error": "..."}`: 400 bad params, 401 missing or wrong key, 50
 | `THREADS` | `2` | onnxruntime threads per generation (1 thread: ~10.5s an image) |
 | `CONCURRENCY` | `1` | Generations at once; more requests queue |
 | `MAX_QUEUE` | `3` | Queued requests beyond this get 503, so the last in line waits ~25s at most |
+| `IDLE` | `240` | Seconds without a generation before the models leave RAM; `0` keeps them loaded. Idle, the container then holds ~45 MB instead of ~170, and the next image takes ~1s longer while they load |
 
 ## Deploy
 

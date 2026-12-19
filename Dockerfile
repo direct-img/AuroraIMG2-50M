@@ -10,7 +10,8 @@ COPY model model
 COPY app.py .
 RUN useradd --system --uid 10001 app
 USER app
-ENV PORT=8080 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# One malloc arena per request thread left the idle container at 85-130 MB after the models were dropped; with two it is ~45
+ENV PORT=8080 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ[\"PORT\"]}/health', timeout=4)"
 CMD ["python", "app.py"]
