@@ -10,8 +10,9 @@ COPY model model
 COPY app.py .
 RUN useradd --system --uid 10001 app
 USER app
-# One malloc arena per request thread left the idle container at 85-130 MB after the models were dropped; with two it is ~45
-ENV PORT=8080 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
+# One malloc arena per request thread left the idle container at 85-130 MB after the models were dropped; with two it is ~45.
+# onnxruntime's official builds report to Microsoft (mobile.events.data.microsoft.com) unless ORT_DISABLE_TELEMETRY is set
+ENV PORT=8080 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2 ORT_DISABLE_TELEMETRY=1
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ[\"PORT\"]}/health', timeout=4)"
 CMD ["python", "app.py"]
